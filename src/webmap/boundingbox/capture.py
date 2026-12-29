@@ -1,6 +1,5 @@
 import io
 import time
-from typing import cast
 
 from PIL import Image, ImageDraw
 from selenium.webdriver.common.by import By
@@ -9,6 +8,43 @@ from selenium.webdriver.remote.webelement import WebElement
 from webmap.boundingbox.bbox import BBox
 from webmap.boundingbox.database import BoundingBoxDB
 from webmap.screenshot import ScreenshotCapture
+
+TEXT_INPUT_TYPES: tuple[str, ...] = (
+    "text",
+    "search",
+    "email",
+    "password",
+    "url",
+    "tel",
+    "number",
+)
+
+
+def _xpath_lower(attr: str) -> str:
+    return (
+        f"translate(@{attr}, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', "
+        "'abcdefghijklmnopqrstuvwxyz')"
+    )
+
+
+_TEXT_INPUT_XPATH: str = (
+    "//input[not(@type) or "
+    + " or ".join(f"{_xpath_lower('type')}='{t}'" for t in TEXT_INPUT_TYPES)
+    + "]"
+)
+_CONTENTEDITABLE_XPATH: str = (
+    f"//*[@contenteditable and ({_xpath_lower('contenteditable')}='true' "
+    f"or {_xpath_lower('contenteditable')}='plaintext-only' "
+    "or normalize-space(@contenteditable)='')]"
+)
+_ARIA_TEXTBOX_XPATH: str = (
+    f"//*[@role and ({_xpath_lower('role')}='textbox' "
+    f"or {_xpath_lower('role')}='searchbox')]"
+)
+TEXTBOX_XPATH: str = (
+    f"//textarea | {_TEXT_INPUT_XPATH} | {_CONTENTEDITABLE_XPATH} "
+    f"| {_ARIA_TEXTBOX_XPATH}"
+)
 
 
 class BoundingBoxCapture(ScreenshotCapture):
@@ -32,6 +68,8 @@ class BoundingBoxCapture(ScreenshotCapture):
     def take_bbox_screenshot(self, url: str) -> bytes | None:
         """Take screenshot of URL with bounding boxes drawn."""
         try:
+            if url != self._loaded_page:
+                self._load_page(url)
             self.driver.execute_script("window.scrollTo(0, 0)")
             time.sleep(0.3)
             fixed_header_height = self._get_header_height()
@@ -85,21 +123,40 @@ class BoundingBoxCapture(ScreenshotCapture):
     def _extract_bboxs(self, elements: list[WebElement]) -> list[BBox]:
         bboxes: list[BBox] = []
 
-        for i, element in enumerate(elements):
+        for element in elements:
             if not element.is_displayed():
                 continue
             bbox = self.get_bbox(element)
-            enabled = element.is_enabled()
             bboxes.append(bbox)
         return bboxes
 
+    @staticmethod
+    def _deduplicate_elements(elements: list[WebElement]) -> list[WebElement]:
+        """Deduplicate WebElements while preserving discovery order."""
+        seen: set[str | int] = set()
+        unique_elements: list[WebElement] = []
+        for element in elements:
+            element_id = getattr(element, "id", None)
+            key: str | int = (
+                element_id
+                if isinstance(element_id, str) and element_id
+                else id(element)
+            )
+            if key not in seen:
+                seen.add(key)
+                unique_elements.append(element)
+        return unique_elements
+
+    def get_text_boxes(self, url: str) -> list[WebElement]:
+        """Return all text input elements on the page."""
+        return self.get_all_by_xpath(url, TEXTBOX_XPATH)
+
     def _collect_elements(self, url: str) -> list[WebElement]:
-        """Returns all the webelements of the current driver"""
+        """Return deduplicated interactive elements for the page."""
         buttons = self.get_all_by_xpath(url, "//button")
-        textarea = self.get_all_by_xpath(url, "//textarea")
+        text_boxes = self.get_text_boxes(url)
         links = self.get_all_by_xpath(url, "//a")
-        elements = buttons + textarea + links
-        return elements
+        return self._deduplicate_elements(buttons + text_boxes + links)
 
     def _get_header_height(self) -> int:
         """Returns the header height of the currennt driver"""
@@ -120,31 +177,49 @@ class BoundingBoxCapture(ScreenshotCapture):
         return fixed_header_height
 
     def get_html(self, url: str) -> str:
-        if url is not self._loaded_page:
+        if url != self._loaded_page:
             self._load_page(url)
         try:
-            html = self.driver.page_source
-            return cast(str, html)
+            html: str = self.driver.page_source
+            return html
         except Exception as e:
             print(f"BoundingBox Error: getting html source {url}: {e}")
             return ""
 
     def get_all_by_xpath(self, url: str, x_string: str) -> list[WebElement]:
-        if url is not self._loaded_page:
+        if url != self._loaded_page:
             self._load_page(url)
         try:
-            buttons = self.driver.find_elements(By.XPATH, x_string)
-            return cast(list[WebElement], buttons)
+            elements: list[WebElement] = self.driver.find_elements(By.XPATH, x_string)
+            return elements
         except Exception as e:
             print(f"BoundingBox Error: getting all by x path {url}: {e}")
             return []
+
+    @staticmethod
+    def _get_element_text(element: WebElement) -> str:
+        text: str = element.text or ""
+        if text.strip():
+            return text
+        for attr in ("value", "placeholder", "aria-label"):
+            attr_val = element.get_attribute(attr)
+            if isinstance(attr_val, str) and attr_val.strip():
+                return attr_val
+        return text
 
     def get_bbox(self, element: WebElement) -> BBox:
         location = element.location
         size = element.size
         x, y = location["x"], location["y"]
         width, height = size["width"], size["height"]
-        bbox = BBox(x, y, x + width, y + height, element.text, element.tag_name)
+        bbox = BBox(
+            x,
+            y,
+            x + width,
+            y + height,
+            self._get_element_text(element),
+            element.tag_name,
+        )
         return bbox
 
     def capture_and_save(self, url: str, fullpage: bool = True) -> bool:
@@ -154,13 +229,8 @@ class BoundingBoxCapture(ScreenshotCapture):
 
         clean_screenshot = self.take_clean_screenshot(url)
 
-        buttons = self.get_all_by_xpath(url, "//button")
-        textarea = self.get_all_by_xpath(url, "//textarea")
-
-        elements = buttons + textarea
-        bounding_boxes = (
-            [self.get_bbox(element) for element in elements] if elements else []
-        )
+        elements = self._collect_elements(url)
+        bounding_boxes = self._extract_bboxs(elements)
 
         bbox_screenshot = self.take_bbox_screenshot(url)
 
